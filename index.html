@@ -64,6 +64,11 @@
   .saveRow button{background:var(--ok);color:#fff;border:none;padding:9px 18px;font-weight:600;cursor:pointer;font-size:14px;}
   .note{margin-top:18px;font-size:12px;color:#8a8a80;}
   footer{text-align:center;font-size:12px;color:#8a8a80;padding:20px;}
+  .datewrap{display:flex;gap:6px;align-items:center;position:relative;}
+  .datewrap input.dtext{flex:1;min-width:0;}
+  .datewrap .calbtn{background:var(--navy);color:#fff;border:none;padding:5px 9px;cursor:pointer;font-size:15px;line-height:1;}
+  .datewrap input.dpick{position:absolute;right:0;bottom:0;width:1px;height:1px;opacity:0;pointer-events:none;}
+  .field textarea{width:100%;padding:5px;border:1px solid var(--steel);font-family:Inter;font-size:14px;}
 </style>
 </head>
 <body>
@@ -95,7 +100,7 @@
 let sessionPassword = null; // the password the admin just logged in with, kept in memory only
 
 // Paste the link to your existing Google Form here — clicking "Report Issue" opens it in a new tab.
-const GOOGLE_FORM_URL = "https://docs.google.com/forms/d/e/1FAIpQLScdTa0QNvfCQjoUE4v0HPbtqGm29u-9Zbzy-2VdOlWJz5a6JQ/viewform";
+const GOOGLE_FORM_URL = "https://docs.google.com/forms/d/e/1FAIpQLSccGUoQFRGYGzYRRf7d7_zs84Lfy1Upw4_CC6L81qNGBLJYkA/viewform";
 
 // --- Google Sheets backend (via Apps Script web app) ---
 // Paste the deployment URL you get from Apps Script > Deploy > Web app here:
@@ -282,6 +287,48 @@ let isAdmin = false;
 let store = {};        // local cache of {docId: {field: value}}, kept in sync with Firestore
 let dbReady = false;
 
+// Dates are stored as yyyy-mm-dd, but shown/typed as dd/mm/yyyy
+function isoToDisplay(iso){
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso || "");
+  return m ? m[3] + "/" + m[2] + "/" + m[1] : (iso || "");
+}
+// returns "" for blank, null for invalid, otherwise yyyy-mm-dd
+function displayToIso(s){
+  s = (s || "").trim();
+  if(!s) return "";
+  const m = /^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{4})$/.exec(s);
+  if(!m) return null;
+  const d = +m[1], mo = +m[2], y = +m[3];
+  const dt = new Date(y, mo - 1, d);
+  if(dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return null;
+  return y + "-" + String(mo).padStart(2,"0") + "-" + String(d).padStart(2,"0");
+}
+function makeDateInput(key, value){
+  const wrap = document.createElement("div"); wrap.className = "datewrap";
+  const text = document.createElement("input");
+  text.type = "text"; text.className = "dtext"; text.placeholder = "dd/mm/yyyy";
+  text.maxLength = 10; text.inputMode = "numeric";
+  text.value = isoToDisplay(value); text.dataset.key = key; text.dataset.ftype = "date";
+  text.addEventListener("input", ()=>{
+    const raw = text.value;
+    if(/^\d{4}-\d{2}-\d{2}$/.test(raw)){ text.value = isoToDisplay(raw); return; } // pasted ISO date
+    let d = raw.replace(/\D/g,"").slice(0,8);
+    if(d.length > 4) d = d.slice(0,2) + "/" + d.slice(2,4) + "/" + d.slice(4);
+    else if(d.length > 2) d = d.slice(0,2) + "/" + d.slice(2);
+    text.value = d;
+  });
+  const btn = document.createElement("button");
+  btn.type = "button"; btn.className = "calbtn"; btn.textContent = "📅"; btn.title = "Pick from calendar";
+  const pick = document.createElement("input"); pick.type = "date"; pick.className = "dpick"; pick.tabIndex = -1;
+  pick.addEventListener("change", ()=>{ text.value = isoToDisplay(pick.value); });
+  btn.onclick = ()=>{
+    pick.value = displayToIso(text.value) || "";
+    if(pick.showPicker) pick.showPicker(); else pick.click();
+  };
+  wrap.appendChild(text); wrap.appendChild(btn); wrap.appendChild(pick);
+  return wrap;
+}
+
 function nodeAt(p){
   let n = {label:"Fuel Farm Mangalore", type:"group", children:DATA};
   for(const key of p){ n = n.children[key]; }
@@ -290,7 +337,10 @@ function nodeAt(p){
 
 // Load the shared data from the Google Sheet (via the Apps Script API) and re-render.
 // Polls on an interval so other visitors' saves show up without anyone hitting refresh.
-function loadData(){
+function loadData(force){
+  // While an admin is logged in, skip the background auto-refresh so it
+  // doesn't wipe what they're typing. Saves/logout pass force=true.
+  if(isAdmin && !force) return;
   fetch(SCRIPT_URL)
     .then(r=>r.json())
     .then(data=>{
@@ -304,8 +354,8 @@ function loadData(){
         "Could not connect to the Google Sheet (" + err.message + "). Check SCRIPT_URL and the Apps Script deployment.";
     });
 }
-loadData();
-setInterval(loadData, REFRESH_MS);
+loadData(true);
+setInterval(()=>loadData(false), REFRESH_MS);
 
 function saveRecord(id, rec){
   return fetch(SCRIPT_URL, {
@@ -316,7 +366,7 @@ function saveRecord(id, rec){
   .then(r=>r.json())
   .then(res=>{
     if(res.error) throw new Error(res.error);
-    loadData(); // pull the fresh sheet state back in
+    loadData(true); // pull the fresh sheet state back in
   });
 }
 
@@ -385,22 +435,24 @@ function render(){
       const f = document.createElement("div"); f.className="field" + (ftype==="textarea" ? " wide" : "");
       const lab = document.createElement("label"); lab.textContent = label; f.appendChild(lab);
       if(isAdmin){
-        let input;
-        if(ftype === "textarea"){
-          input = document.createElement("textarea"); input.rows = 2;
-          input.style.width="100%"; input.style.padding="5px"; input.style.border="1px solid var(--steel)"; input.style.fontFamily="Inter";
+        if(ftype === "date"){
+          f.appendChild(makeDateInput(key, rec[key]));
         } else {
-          input = document.createElement("input");
-          input.type = ftype === "date" ? "date" : "text";
+          let input;
+          if(ftype === "textarea"){
+            input = document.createElement("textarea"); input.rows = 2;
+          } else {
+            input = document.createElement("input"); input.type = "text";
+          }
+          if(maxLen) input.maxLength = maxLen;
+          input.value = rec[key] || "";
+          input.dataset.key = key; f.appendChild(input);
         }
-        if(maxLen) input.maxLength = maxLen;
-        input.value = rec[key] || "";
-        input.dataset.key = key; f.appendChild(input);
       } else {
         const val = document.createElement("div");
         const isDue = ftype === "date" && key.toLowerCase().includes("due");
         val.className = "val" + (rec[key] ? (isDue?" due":"") : " empty");
-        val.textContent = rec[key] || "Not set";
+        val.textContent = rec[key] ? (ftype === "date" ? isoToDisplay(rec[key]) : rec[key]) : "Not set";
         f.appendChild(val);
       }
       fields.appendChild(f);
@@ -412,7 +464,20 @@ function render(){
       const btn = document.createElement("button"); btn.textContent="Save";
       btn.onclick = ()=>{
         const newRec = {};
-        fields.querySelectorAll("input").forEach(inp=>{ newRec[inp.dataset.key] = inp.value; });
+        let bad = null;
+        fields.querySelectorAll("[data-key]").forEach(inp=>{
+          if(inp.dataset.ftype === "date"){
+            const iso = displayToIso(inp.value);
+            if(iso === null){ bad = inp; return; }
+            newRec[inp.dataset.key] = iso;
+          } else {
+            newRec[inp.dataset.key] = inp.value;
+          }
+        });
+        if(bad){
+          alert("Please enter dates as dd/mm/yyyy (e.g. 05/03/2026), or leave the field blank.");
+          bad.focus(); return;
+        }
         btn.disabled = true; btn.textContent = "Saving…";
         saveRecord(id, newRec).catch(err=>{
           alert("Save failed: " + err.message);
@@ -437,7 +502,7 @@ document.getElementById("adminBtn").onclick = ()=>{
     isAdmin = false;
     sessionPassword = null;
     setAdminUI();
-    render();
+    loadData(true);   // fetch the latest data now that auto-refresh is back on
     return;
   }
   const pw = prompt("Enter admin password:");
